@@ -55,6 +55,35 @@ python run.py
 
 This starts the proxy (with automatic restart on crash) and the daily digest scheduler in a single process. Stop it with Ctrl-C.
 
+## Running as a background service
+
+Two systemd unit files are included. Edit the `User=` and `WorkingDirectory=` / `ExecStart=` paths in whichever you use before installing.
+
+### System service (starts at boot, runs as a specific user)
+
+```bash
+sudo cp llm-safety.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now llm-safety
+sudo journalctl -u llm-safety -f   # follow logs
+```
+
+### User service (starts on login, no root required)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp llm-safety.user.service ~/.config/systemd/user/llm-safety.service
+systemctl --user daemon-reload
+systemctl --user enable --now llm-safety
+journalctl --user -u llm-safety -f   # follow logs
+```
+
+To have the user service start at boot without needing to log in first (recommended for a server):
+
+```bash
+sudo loginctl enable-linger $USER
+```
+
 ## Manual review
 
 To review a specific date without waiting for the scheduler:
@@ -73,6 +102,8 @@ config.py                          — all settings
 run.py                             — daemon (proxy watchdog + scheduler + email)
 proxy.py                           — Starlette proxy
 review_sessions.py                 — review runner (also usable standalone)
+llm-safety.service                 — systemd system service unit
+llm-safety.user.service            — systemd user service unit
 logs/
   kids_conversations.jsonl         — pending (unreviewed) sessions
   kids_conversations.archive.jsonl — reviewed sessions
