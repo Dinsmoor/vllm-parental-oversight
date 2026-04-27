@@ -1,0 +1,14 @@
+# Logs and reports contain personal conversation data
+logs/
+reports/
+
+# Python
+__pycache__/
+*.py[cod]
+*.swp
+*.swo
+
+# Virtual environments
+.venv/
+venv/
+env/

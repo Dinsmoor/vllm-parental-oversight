@@ -1,0 +1,73 @@
+# llm-safety
+
+A lightweight logging proxy and daily safety-review system for a local vLLM server. Intended for parents who run a local LLM for their kids and want visibility into what is being discussed.
+
+## What it does
+
+- **Proxy** — sits between the client (e.g. Qwen Code) and your vLLM server, logging all conversations to a JSONL file. Internal agent scaffolding calls are filtered out; only the actual human-readable exchanges are kept. Each session (30 min inactivity = new session) is stored as a single up-to-date entry — earlier versions of the same conversation are replaced rather than duplicated.
+- **Daily digest** — at a configured time each morning, reviews the previous day's sessions using the local model and writes a Markdown safety report.
+- **Email** — sends the report to a configured address via SMTP.
+
+## Requirements
+
+```
+pip install httpx uvicorn starlette
+```
+
+vLLM must be running and accessible at the URL configured in `config.py`.
+
+## Setup
+
+1. Copy and edit the config:
+
+```python
+# config.py
+PROXY_PORT   = 8001
+VLLM_URL     = "http://localhost:8000"
+LOG_FILE     = "logs/kids_conversations.jsonl"
+REVIEW_MODEL = "qwen3coder"
+DIGEST_TIME  = "08:00"       # 24h local time
+EMAIL_ENABLED = True
+EMAIL_FROM   = "proxy@home.lan"
+EMAIL_TO     = ["parent@example.com"]
+SMTP_HOST    = "localhost"
+SMTP_PORT    = 25
+SMTP_USER    = ""
+SMTP_PASSWORD = ""
+SMTP_USE_TLS  = False
+```
+
+2. Point the client at the proxy port instead of vLLM directly. For Qwen Code, set the base URL to `http://<server>:8001`.
+
+3. Start the daemon:
+
+```bash
+python run.py
+```
+
+This starts the proxy (with automatic restart on crash) and the daily digest scheduler in a single process. Stop it with Ctrl-C.
+
+## Manual review
+
+To review a specific date without waiting for the scheduler:
+
+```bash
+python review_sessions.py              # today
+python review_sessions.py 2026-04-27  # specific date
+```
+
+Reports are written to `reports/YYYY-MM-DD_kids_local.md`. After a successful review, the reviewed sessions are moved from `logs/kids_conversations.jsonl` to `logs/kids_conversations.archive.jsonl` so reruns don't duplicate reviews. Sessions that failed to review (model error, network issue) stay in the main log and will be picked up on the next run.
+
+## File layout
+
+```
+config.py                          — all settings
+run.py                             — daemon (proxy watchdog + scheduler + email)
+proxy.py                           — Starlette proxy
+review_sessions.py                 — review runner (also usable standalone)
+logs/
+  kids_conversations.jsonl         — pending (unreviewed) sessions
+  kids_conversations.archive.jsonl — reviewed sessions
+reports/
+  YYYY-MM-DD_kids_local.md         — daily safety reports
+```
