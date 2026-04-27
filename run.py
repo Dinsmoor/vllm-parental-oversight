@@ -63,6 +63,23 @@ def send_report_email(report_path):
         print(f"[digest] email failed: {exc}")
 
 
+# ── Email preflight ───────────────────────────────────────────────────────────
+
+def check_email_auth():
+    """Connect and authenticate against the SMTP server; raise on failure."""
+    ctx = ssl.create_default_context()
+    smtp = smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=10)
+    try:
+        smtp.ehlo()
+        if config.SMTP_USE_TLS:
+            smtp.starttls(context=ctx)
+            smtp.ehlo()
+        if config.SMTP_USER:
+            smtp.login(config.SMTP_USER, config.SMTP_PASSWORD)
+    finally:
+        smtp.quit()
+
+
 # ── Scheduler ─────────────────────────────────────────────────────────────────
 
 def _parse_digest_time() -> tuple[int, int]:
@@ -104,6 +121,33 @@ def main():
     print(f"  proxy  → :{config.PROXY_PORT} → {config.VLLM_URL}")
     print(f"  digest → daily at {config.DIGEST_TIME} local time")
     print(f"  email  → {'enabled → ' + ', '.join(config.EMAIL_TO) if config.EMAIL_ENABLED else 'disabled'}")
+
+    print("[vllm] checking connection …")
+    try:
+        import httpx
+        resp = httpx.get(f"{config.VLLM_URL}/v1/models", timeout=5)
+        resp.raise_for_status()
+        available = [m["id"] for m in resp.json().get("data", [])]
+    except Exception as exc:
+        raise SystemExit(f"[vllm] not reachable at {config.VLLM_URL}: {exc}")
+
+    if config.REVIEW_MODEL in available:
+        print(f"[vllm] OK (model: {config.REVIEW_MODEL})")
+    elif available:
+        import review_sessions as _rs
+        _rs.REVIEW_MODEL = available[0]
+        print(f"[vllm] WARNING: '{config.REVIEW_MODEL}' not found, using '{available[0]}'")
+        print(f"[vllm] available models: {', '.join(available)}")
+    else:
+        raise SystemExit("[vllm] no models loaded")
+
+    if config.EMAIL_ENABLED:
+        print("[email] checking SMTP credentials …")
+        try:
+            check_email_auth()
+            print("[email] OK")
+        except Exception as exc:
+            raise SystemExit(f"[email] authentication failed: {exc}")
 
     proxy = threading.Thread(target=_proxy_thread, daemon=True, name="proxy")
     scheduler = threading.Thread(target=_scheduler_thread, daemon=True, name="scheduler")

@@ -10,11 +10,19 @@ A lightweight logging proxy and daily safety-review system for a local vLLM serv
 
 ## Requirements
 
+**Python 3.10+** (uses `match`-free but relies on `X | Y` type hints and `date.fromisoformat`).
+
+**pip dependencies:**
 ```
 pip install httpx uvicorn starlette
 ```
 
-vLLM must be running and accessible at the URL configured in `config.py`.
+**System dependencies:**
+- [vLLM](https://docs.vllm.ai/en/latest/getting_started/installation.html) — must be running before you start the proxy. The model referenced by `REVIEW_MODEL` in `config.py` must be loaded.
+- *(Optional)* An MTA or SMTP relay if you want email delivery. Options:
+  - Local: `sudo apt install postfix` (choose "Internet Site" or "Local only")
+  - Remote: any SMTP provider (Gmail, Fastmail, etc.) — see the email section in `config.py`
+  - If `EMAIL_ENABLED = False`, reports are still written to `reports/` every morning — no mail setup needed.
 
 ## Setup
 
