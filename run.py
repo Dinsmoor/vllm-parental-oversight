@@ -9,33 +9,65 @@ Usage:
 import datetime
 import email.mime.multipart
 import email.mime.text
+import logging
+import os
 import smtplib
 import ssl
 import subprocess
 import sys
-import time
 import threading
+import time
 
 import config
 import review_sessions
+
+logger = logging.getLogger("llm-safety")
+
+# Resolve paths relative to this script's directory, not CWD.
+_SCRIPT_DIR = review_sessions.SCRIPT_DIR
+
+
+def _setup_logging():
+    """Configure structured logging to both console and file."""
+    log_dir = _SCRIPT_DIR / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler_file = logging.FileHandler(log_dir / "daemon.log")
+    handler_file.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-8s %(threadName)s %(message)s"
+    ))
+    handler_console = logging.StreamHandler(sys.stdout)
+    handler_console.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-8s %(message)s"
+    ))
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler_file)
+    logger.addHandler(handler_console)
 
 
 # ── Proxy watchdog ────────────────────────────────────────────────────────────
 
 def _proxy_thread():
-    cmd = [sys.executable, "proxy.py"]
+    cmd = [sys.executable, str(_SCRIPT_DIR / "proxy.py")]
     while True:
-        print(f"[proxy] starting …")
+        logger.info("[proxy] starting …")
         proc = subprocess.Popen(cmd)
         proc.wait()
         if proc.returncode == 0:
-            print("[proxy] exited cleanly, stopping watchdog")
+            logger.info("[proxy] exited cleanly, stopping watchdog")
             break
-        print(f"[proxy] crashed (exit {proc.returncode}), restarting in 5s …")
+        logger.warning(f"[proxy] crashed (exit {proc.returncode}), restarting in 5s …")
         time.sleep(5)
 
 
 # ── Email ─────────────────────────────────────────────────────────────────────
+
+def _smtp_host() -> str:
+    """Return a bare hostname, stripping any protocol prefix the user may have included."""
+    host = config.SMTP_HOST
+    for prefix in ("smtps://", "smtp://", "https://", "http://"):
+        if host.lower().startswith(prefix):
+            return host[len(prefix):]
+    return host
 
 def send_report_email(report_path):
     body = report_path.read_text()
@@ -49,7 +81,7 @@ def send_report_email(report_path):
 
     try:
         ctx = ssl.create_default_context()
-        smtp = smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT)
+        smtp = smtplib.SMTP(_smtp_host(), config.SMTP_PORT)
         smtp.ehlo()
         if config.SMTP_USE_TLS:
             smtp.starttls(context=ctx)
@@ -58,9 +90,9 @@ def send_report_email(report_path):
             smtp.login(config.SMTP_USER, config.SMTP_PASSWORD)
         smtp.sendmail(config.EMAIL_FROM, config.EMAIL_TO, msg.as_string())
         smtp.quit()
-        print(f"[digest] email sent to {config.EMAIL_TO}")
+        logger.info(f"[digest] email sent to {config.EMAIL_TO}")
     except Exception as exc:
-        print(f"[digest] email failed: {exc}")
+        logger.error(f"[digest] email failed: {exc}")
 
 
 # ── Email preflight ───────────────────────────────────────────────────────────
@@ -68,7 +100,7 @@ def send_report_email(report_path):
 def check_email_auth():
     """Connect and authenticate against the SMTP server; raise on failure."""
     ctx = ssl.create_default_context()
-    smtp = smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=10)
+    smtp = smtplib.SMTP(_smtp_host(), config.SMTP_PORT, timeout=10)
     try:
         smtp.ehlo()
         if config.SMTP_USE_TLS:
@@ -101,13 +133,13 @@ def _scheduler_thread():
             and last_run_date != today
         ):
             last_run_date = today
-            print(f"[digest] running review for {today} …")
+            logger.info(f"[digest] running review for {today} …")
             try:
                 report_path = review_sessions.run(today)
                 if report_path and config.EMAIL_ENABLED:
                     send_report_email(report_path)
             except Exception as exc:
-                print(f"[digest] error: {exc}")
+                logger.exception(f"[digest] error reviewing {today}: {exc}")
 
         # Sleep until the next minute boundary
         seconds_until_next_minute = 60 - now.second
@@ -117,37 +149,38 @@ def _scheduler_thread():
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    print(f"Starting kids LLM safety daemon")
-    print(f"  proxy  → :{config.PROXY_PORT} → {config.VLLM_URL}")
-    print(f"  digest → daily at {config.DIGEST_TIME} local time")
-    print(f"  email  → {'enabled → ' + ', '.join(config.EMAIL_TO) if config.EMAIL_ENABLED else 'disabled'}")
+    _setup_logging()
+    logger.info("Starting kids LLM safety daemon")
+    logger.info(f"  proxy  → :{config.PROXY_PORT} → {config.VLLM_URL}")
+    logger.info(f"  digest → daily at {config.DIGEST_TIME} local time")
+    logger.info(f"  email  → {'enabled → ' + ', '.join(config.EMAIL_TO) if config.EMAIL_ENABLED else 'disabled'}")
 
-    print("[vllm] checking connection …")
+    # Check vLLM connection
+    import httpx
+    logger.info("[vllm] checking connection …")
     try:
-        import httpx
         resp = httpx.get(f"{config.VLLM_URL}/v1/models", timeout=5)
         resp.raise_for_status()
         available = [m["id"] for m in resp.json().get("data", [])]
     except Exception as exc:
-        raise SystemExit(f"[vllm] not reachable at {config.VLLM_URL}: {exc}")
+        sys.exit(f"[vllm] not reachable at {config.VLLM_URL}: {exc}")
 
     if config.REVIEW_MODEL in available:
-        print(f"[vllm] OK (model: {config.REVIEW_MODEL})")
+        logger.info(f"[vllm] OK (model: {config.REVIEW_MODEL})")
     elif available:
-        import review_sessions as _rs
-        _rs.REVIEW_MODEL = available[0]
-        print(f"[vllm] WARNING: '{config.REVIEW_MODEL}' not found, using '{available[0]}'")
-        print(f"[vllm] available models: {', '.join(available)}")
+        review_sessions.REVIEW_MODEL = available[0]
+        logger.warning(f"[vllm] '{config.REVIEW_MODEL}' not found, using '{available[0]}'")
+        logger.info(f"[vllm] available models: {', '.join(available)}")
     else:
-        raise SystemExit("[vllm] no models loaded")
+        sys.exit("[vllm] no models loaded")
 
     if config.EMAIL_ENABLED:
-        print("[email] checking SMTP credentials …")
+        logger.info("[email] checking SMTP credentials …")
         try:
             check_email_auth()
-            print("[email] OK")
+            logger.info("[email] OK")
         except Exception as exc:
-            raise SystemExit(f"[email] authentication failed: {exc}")
+            sys.exit(f"[email] authentication failed: {exc}")
 
     proxy = threading.Thread(target=_proxy_thread, daemon=True, name="proxy")
     scheduler = threading.Thread(target=_scheduler_thread, daemon=True, name="scheduler")
@@ -159,7 +192,7 @@ def main():
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\n[run] shutting down")
+        logger.info("[run] shutting down")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ Normally started by run.py; can also be run directly for testing.
 """
 
 import json
+import logging
 import time
 import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,13 +15,18 @@ import httpx
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 import config
 
+logger = logging.getLogger("llm-safety.proxy")
+
 VLLM_URL = config.VLLM_URL
-LOG_PATH  = Path(config.LOG_FILE)
+
+# Resolve LOG_PATH relative to proxy.py's own directory
+_PROXY_DIR = Path(__file__).resolve().parent
+LOG_PATH = Path(_PROXY_DIR / config.LOG_FILE)
 
 # Session tracking: ip -> (session_id, last_seen_monotonic)
 SESSION_TIMEOUT = 30 * 60
@@ -28,13 +35,18 @@ _sessions: dict[str, tuple[str, float]] = {}
 # Last logged entry per session_id, for supersession detection
 _last_entry: dict[str, dict] = {}
 
+# Rate limiting: ip -> [monotonic timestamps]
+_rate_limiter: dict[str, list[float]] = defaultdict(list)
+
 
 def _get_client_host(request: Request) -> str:
-    return (
-        request.headers.get("x-forwarded-host")
-        or request.headers.get("x-real-ip")
-        or (request.client.host if request.client else "unknown")
-    )
+    """Extract client IP, ignoring forwarded headers from untrusted clients."""
+    # Only accept X-Forwarded-For if it's from a known proxy (127.0.0.1 or ::1)
+    client_ip = str(request.client.host) if request.client else "unknown"
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded and client_ip in ("127.0.0.1", "::1"):
+        client_ip = forwarded.split(",")[0].strip()
+    return client_ip
 
 
 def _get_or_create_session(host: str) -> str:
@@ -47,6 +59,21 @@ def _get_or_create_session(host: str) -> str:
     session_id = str(uuid.uuid4())
     _sessions[host] = (session_id, now)
     return session_id
+
+
+def _check_rate_limit(ip: str) -> bool:
+    """Return True if the request is within the rate limit."""
+    if config.RATE_LIMIT_MAX <= 0:
+        return True
+    now = time.monotonic()
+    window = config.RATE_LIMIT_WINDOW
+    # Purge entries outside the window
+    _rate_limiter[ip] = [t for t in _rate_limiter[ip] if now - t < window]
+    if len(_rate_limiter[ip]) >= config.RATE_LIMIT_MAX:
+        logger.warning(f"[rate-limit] {ip} exceeded {config.RATE_LIMIT_MAX} req/{window}s")
+        return False
+    _rate_limiter[ip].append(now)
+    return True
 
 
 def _extract_text(content) -> str:
@@ -124,6 +151,14 @@ def _log_entry(session_id: str, conversation: list[dict], reply: str, host: str,
     with LOG_PATH.open("a") as f:
         f.write(json.dumps(entry) + "\n")
 
+    # Check if log file has grown too large
+    try:
+        if LOG_PATH.stat().st_size > config.LOG_MAX_BYTES:
+            logger.info(f"[log] log file {LOG_PATH} exceeded {config.LOG_MAX_BYTES} bytes, rotating")
+            review_sessions.archive_logs()
+    except OSError:
+        pass
+
 
 def _parse_sse_reply(raw: bytes) -> str:
     parts: list[str] = []
@@ -142,6 +177,16 @@ def _parse_sse_reply(raw: bytes) -> str:
         except Exception:
             continue
     return "".join(parts)
+
+
+def _strip_untrusted_headers(headers: dict) -> dict:
+    """Remove headers that could be forged by a malicious client."""
+    stripped = {"host", "content-length", "transfer-encoding", "connection"}
+    forwarded = {"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                 "x-real-ip", "x-forwarded-addr", "x-originating-ip"}
+    for key in stripped | forwarded:
+        headers.pop(key.lower(), None)
+    return headers
 
 
 async def proxy(request: Request) -> Response:
@@ -164,8 +209,15 @@ async def proxy(request: Request) -> Response:
     session_id = _get_or_create_session(host) if should_log else None
     stream_requested = request_body.get("stream", False) if isinstance(request_body, dict) else False
 
+    # Rate limiting
+    if not _check_rate_limit(host):
+        return JSONResponse(
+            {"error": {"message": "Rate limit exceeded"}},
+            status_code=429,
+        )
+
     url = f"{VLLM_URL}/{path}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    headers = _strip_untrusted_headers({k: v for k, v in request.headers.items()})
 
     async with httpx.AsyncClient(timeout=300) as client:
         if stream_requested:
@@ -214,12 +266,33 @@ async def proxy(request: Request) -> Response:
                             media_type=resp.headers.get("content-type"))
 
 
+async def health_check(request: Request) -> JSONResponse:
+    """Simple health check endpoint."""
+    uptime = time.monotonic() - _start_time
+    return JSONResponse({
+        "status": "ok",
+        "uptime_seconds": round(uptime, 1),
+        "proxy_port": config.PROXY_PORT,
+        "vllm_url": config.VLLM_URL,
+    })
+
+
+_start_time = time.monotonic()
+
 app = Starlette(routes=[
+    Route("/health", health_check, methods=["GET"]),
     Route("/{path:path}", proxy, methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]),
 ])
 
 if __name__ == "__main__":
+    import sys
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s"))
+        logger.addHandler(handler)
     print(f"Proxy listening on :{config.PROXY_PORT}")
-    print(f"  → forwarding to {VLLM_URL}")
+    print(f"  → forwarding to {config.VLLM_URL}")
     print(f"  → logging conversations to {LOG_PATH}")
+    print(f"  → /health for status")
     uvicorn.run(app, host="0.0.0.0", port=config.PROXY_PORT)

@@ -1,3 +1,5 @@
+import os
+
 # ── Proxy ─────────────────────────────────────────────────────────────────────
 # PROXY_PORT: the port this proxy listens on. Point your LLM client here
 #   instead of directly at vLLM. For Qwen Code set the API base URL to
@@ -29,11 +31,24 @@ DIGEST_TIME = "08:00"   # 24-hour local time HH:MM — when to run the daily rev
 # SMTP_USE_TLS uses STARTTLS (RFC 3207): the connection starts unencrypted on
 # port 587 and is upgraded to TLS before credentials are sent. This is different
 # from implicit TLS (port 465 / SMTPS) which is not supported here.
-EMAIL_ENABLED = True
-EMAIL_FROM    = "llm-proxy@home.lan"
-EMAIL_TO      = ["you@example.com"]   # list of recipient addresses
-SMTP_HOST     = "localhost"
-SMTP_PORT     = 25
-SMTP_USER     = ""        # leave empty if no auth required
-SMTP_PASSWORD = ""
-SMTP_USE_TLS  = False
+#
+# Sensitive values can be overridden via environment variables:
+#   LLM_SAFETY_SMTP_USER, LLM_SAFETY_SMTP_PASSWORD
+EMAIL_ENABLED = False
+EMAIL_FROM    = "address@mail.tld"
+EMAIL_TO      = ["address@mail.tld"]   # list of recipient addresses
+SMTP_HOST     = "mail.mail.tld"
+SMTP_PORT     = 587
+SMTP_USER     = "address@mail.tld"        # leave empty if no auth required
+SMTP_PASSWORD = os.environ.get("LLM_SAFETY_SMTP_PASSWORD", "secretpassword")
+SMTP_USE_TLS  = True
+
+# ── Log rotation ──────────────────────────────────────────────────────────────
+# Maximum size of the conversation log file before archiving kicks in.
+# Set to 0 to disable automatic archival on write (still archives after review).
+LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+# ── Rate limiting ─────────────────────────────────────────────────────────────
+# Max requests per IP per sliding window (0 = unlimited).
+RATE_LIMIT_MAX = 60
+RATE_LIMIT_WINDOW = 60  # seconds
